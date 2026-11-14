@@ -1,0 +1,33 @@
+/* Preserve Django's native theme, contrast controls and responsive navigation. */
+#changelist { border: 1px solid var(--hairline-color); border-radius: 6px; }
+#changelist .results { overflow: auto; max-height: 72vh; }
+#changelist table { width: 100%; }
+#changelist table thead th { position: sticky; top: 0; z-index: 2; background: var(--darkened-bg); white-space: nowrap; }
+#changelist table tbody th, #changelist table tbody td { padding: 12px 10px; vertical-align: middle; line-height: 1.5; }
+#changelist table tbody tr:hover { background: var(--selected-bg); }
+#changelist .paginator { font-variant-numeric: tabular-nums; }
+#changelist .field-reference { font-family: var(--font-family-monospace); white-space: nowrap; }
+#changelist .field-user_link, #changelist .field-creator_link, #changelist .field-applicant_link { min-width: 160px; max-width: 240px; }
+#changelist .field-user_link a, #changelist .field-creator_link a, #changelist .field-applicant_link a { display: inline-block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+#changelist .field-address, #changelist .field-gyms_summary { min-width: 180px; max-width: 280px; white-space: normal; }
+#changelist .field-client_summary, #changelist .field-state, #changelist .field-training_window { white-space: nowrap; }
+.status-badge { display: inline-block; padding: 3px 9px; border-radius: 4px; border: 1px solid currentColor; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.status-neutral { color: var(--body-quiet-color); }
+.status-success { color: #18753c; background: #e9f5ed; }
+.status-info { color: #155e91; background: #e8f2fa; }
+.status-warning { color: #855800; background: #fff4d6; }
+.status-danger { color: #a42323; background: #fceeee; }
+html[data-theme="dark"] .status-success { color: #98dfb2; background: #143523; }
+html[data-theme="dark"] .status-info { color: #9cccf2; background: #17354b; }
+html[data-theme="dark"] .status-warning { color: #f5d486; background: #403213; }
+html[data-theme="dark"] .status-danger { color: #f5aaaa; background: #462020; }
+.readonly { overflow-wrap: anywhere; }
+.import-messages th, .import-messages td { padding: 4px 10px 4px 0; text-align: left; vertical-align: top; white-space: pre-wrap; }
+.inline-group .tabular .original p { position: static; height: auto; }
+.inline-group .tabular { overflow-x: auto; }
+@media (prefers-color-scheme: dark) {
+  html[data-theme="auto"] .status-success { color: #98dfb2; background: #143523; }
+  html[data-theme="auto"] .status-info { color: #9cccf2; background: #17354b; }
+  html[data-theme="auto"] .status-warning { color: #f5d486; background: #403213; }
+  html[data-theme="auto"] .status-danger { color: #f5aaaa; background: #462020; }
+}

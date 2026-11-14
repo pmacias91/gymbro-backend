@@ -1,0 +1,4 @@
+-r base.in
+pytest
+pytest-django==4.14.0
+ruff

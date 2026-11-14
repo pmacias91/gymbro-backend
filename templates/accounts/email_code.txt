@@ -1,0 +1,13 @@
+FYLKO
+{{ title }}
+
+{% if recovery %}Use this code in the app to reset your password.{% else %}Use this code in the app to verify your email and create your account.{% endif %}
+
+{{ code }}
+
+Your code expires in {{ minutes }} minutes. If you request another code, only the newest one works.
+Never share this code. Fylko will never ask you for it in a message or a call.
+
+If you didn't request this email, you can ignore it. No account or password has been changed.
+
+Your gym. Your pace. Your people.
