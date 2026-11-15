@@ -12,7 +12,8 @@ from rest_framework.test import APIClient
 from apps.accounts.models import User
 from apps.gyms import csv_import, views
 from apps.gyms.csv_import import MAX_FILE_BYTES, MAX_ROWS
-from apps.gyms.models import Gym, GymChain, GymImport, GymMembership
+from apps.gyms.models import Gym, GymChain, GymImport, UserGym
+from apps.gyms.tests.factories import make_chain, make_gym, make_user_gym
 from apps.location.models import City, Country
 from common.serializers import CONFLICT_MESSAGE
 
@@ -43,9 +44,7 @@ def city():
 
 @pytest.fixture
 def chains():
-    return {
-        letter: GymChain.objects.create(name=f"Chain {letter}") for letter in ("A", "B", "C", "D")
-    }
+    return {letter: make_chain(name=f"Chain {letter}") for letter in ("A", "B", "C", "D")}
 
 
 @pytest.fixture
@@ -71,7 +70,7 @@ def post(client, data, **extra):
 
 
 def by_code(response):
-    return {r["gym"]["external_code"]: r for r in response.json()["rows"]}
+    return {r["gym"]["slug"]: r for r in response.json()["rows"]}
 
 
 # Preview
@@ -109,9 +108,12 @@ def test_preview_of_the_sample_file_plans_gyms_without_saving(admin, city, chain
             "name": "Gym A04",
             "address": "Test Street A04, 1",
             "postal_code": "",
-            "external_code": "VAL-A-04",
+            "slug": "VAL-A-04",
+            "website_url": "",
+            "latitude": None,
+            "longitude": None,
             "is_active": True,
-            "chain": {"id": str(chains["A"].pk), "name": "Chain A"},
+            "chain": {"id": str(chains["A"].pk), "name": "Chain A", "slug": "chain-a"},
         },
         "duplicate_of_gym_id": None,
         "duplicate_of_line": None,
@@ -138,14 +140,10 @@ def test_preview_of_the_sample_file_plans_gyms_without_saving(admin, city, chain
 
 def test_preview_shows_updates_and_conflicts_with_saved_gyms(admin, city, chains):
     other_city = City.objects.create(country=city.country, name="Other Town")
-    same_location = Gym.objects.create(city=city, name="GYM A01", address="test street a01, 1")
-    same_code = Gym.objects.create(
-        city=city, name="Closed Gym", external_code="VAL-B-03", is_active=False
-    )
-    only_chain = Gym.objects.create(
-        city=city, name="Gym D01", address="Test Street D01, 1", external_code="VAL-D-01"
-    )
-    Gym.objects.create(city=other_city, name="Gym C01", external_code="VAL-C-01")
+    same_location = make_gym(city=city, name="GYM A01", address="test street a01, 1")
+    same_code = make_gym(city=city, name="Closed Gym", slug="VAL-B-03", is_active=False)
+    only_chain = make_gym(city=city, name="Gym D01", address="Test Street D01, 1", slug="VAL-D-01")
+    make_gym(city=other_city, name="Gym C01", slug="VAL-C-01")
     before = database_snapshot()
 
     with read_only_database():
@@ -158,52 +156,58 @@ def test_preview_shows_updates_and_conflicts_with_saved_gyms(admin, city, chains
         summary["to_update"],
         summary["invalid"],
         summary["rows_with_conflicts"],
-    ) == (57, 2, 1, 1)
+    ) == (56, 2, 2, 2)
     rows = by_code(response)
-    # No external code on the saved gym: the row cannot adopt it, so it is a conflict.
+    # No slug on the saved gym: the row cannot adopt it, so it is a conflict.
     assert rows["VAL-A-01"]["action"] == "error"
     assert rows["VAL-A-01"]["errors"] == {
-        "non_field_errors": ["Constraint “gym_city_location_unique” is violated."]
+        "non_field_errors": ["Constraint “gym_location_unique” is violated."]
     }
     assert rows["VAL-A-01"]["conflicts"] == [
         {
             "id": str(same_location.pk),
             "name": "GYM A01",
             "address": "test street a01, 1",
-            "external_code": "",
+            "slug": same_location.slug,
             "is_active": True,
             "reasons": ["name_address"],
-            "differences": ["name", "address", "external_code", "chain"],
+            "differences": ["name", "address", "slug", "chain"],
         }
     ]
-    # Same external code: an update, listing each changed value as saved and as in the file.
-    chain_b = {"id": str(chains["B"].pk), "name": "Chain B"}
+    # Same slug: an update, listing each changed value as saved and as in the file.
+    chain_b = {"id": str(chains["B"].pk), "name": "Chain B", "slug": "chain-b"}
     assert rows["VAL-B-03"]["action"] == "update"
     assert rows["VAL-B-03"]["update_of_gym_id"] == str(same_code.pk)
     assert rows["VAL-B-03"]["changes"] == [
         {"field": "name", "old": "Closed Gym", "new": "Gym B03"},
-        {"field": "address", "old": "", "new": "Test Street B03, 1"},
+        {"field": "address", "old": "1 Test Street", "new": "Test Street B03, 1"},
         {"field": "is_active", "old": False, "new": True},
         {"field": "chain", "old": None, "new": chain_b},
     ]
     assert rows["VAL-B-03"]["conflicts"] == [] and rows["VAL-B-03"]["errors"] == {}
     assert rows["VAL-D-01"]["changes"] == [
-        {"field": "chain", "old": None, "new": {"id": str(chains["D"].pk), "name": "Chain D"}}
+        {
+            "field": "chain",
+            "old": None,
+            "new": {"id": str(chains["D"].pk), "name": "Chain D", "slug": "chain-d"},
+        }
     ]
     assert rows["VAL-D-01"]["update_of_gym_id"] == str(only_chain.pk)
     # Gyms of other cities are never involved.
-    assert rows["VAL-C-01"]["action"] == "create" and rows["VAL-C-01"]["conflicts"] == []
+    assert rows["VAL-C-01"]["action"] == "error"
+    assert "slug" in rows["VAL-C-01"]["errors"]
+    assert rows["VAL-C-01"]["conflicts"][0]["reasons"] == ["slug"]
     assert rows["VAL-C-01"]["update_of_gym_id"] is None and rows["VAL-C-01"]["changes"] == []
     assert database_snapshot() == before
 
 
 def test_preview_reports_row_errors_and_chain_warnings_together(admin, city, chains):
     content = csv_bytes(
-        row("Fine", chain="chain a", external_code="X1"),
-        row("x" * 121, chain="Chain Z"),
-        row("Dup", external_code="X1"),
+        row("Fine", chain="chain-a", slug="X1"),
+        row("x" * 181, chain="chain-z"),
+        row("Dup", slug="X1"),
         row("Short") + ",extra",
-        row("Flag", is_active="maybe", chain="\tChain B\t"),
+        row("Flag", is_active="maybe", chain="\tchain-b\t"),
     )
     response = post(admin, form(city, content))
     assert response.status_code == 200
@@ -217,13 +221,13 @@ def test_preview_reports_row_errors_and_chain_warnings_together(admin, city, cha
     ]
     assert rows[0]["gym"]["chain"]["name"] == "Chain A"
     assert rows[1]["errors"] == {
-        "name": ["Ensure this value has at most 120 characters (it has 121)."]
+        "name": ["Ensure this value has at most 180 characters (it has 181)."]
     }
     assert rows[1]["warnings"] == [
-        "Chain 'Chain Z' does not match an existing chain; the gym will be independent."
+        "Chain 'chain-z' does not match an existing chain; the gym will be independent."
     ]
     assert rows[2]["errors"] == {
-        "non_field_errors": ["Same external code as line 2, with different values."]
+        "non_field_errors": ["Same slug as line 2, with different values."]
     }
     assert rows[3]["gym"] is None
     assert rows[3]["errors"] == {"non_field_errors": ["Expected 6 values, found 7."]}
@@ -312,7 +316,7 @@ def test_only_post_is_allowed(method):
         ({"dry_run": "maybe"}, {"dry_run": ["Must be a valid boolean."]}, False),
         ({"city_id": "not-a-uuid"}, {"city_id": ["Must be a valid UUID."]}, False),
         (
-            {"file": "external_code,name\r\nX,Gym\r\n"},  # text, not an uploaded file
+            {"file": "slug,name\r\nX,Gym\r\n"},  # text, not an uploaded file
             {"file": ["The submitted data was not a file. Check the encoding type on the form."]},
             False,
         ),
@@ -331,11 +335,11 @@ def test_only_post_is_allowed(method):
             True,
         ),
         (
-            {"file": csv_bytes(row(), header="name,chain")},
+            {"file": csv_bytes(row(), header="name,chain_slug")},
             {
                 "file": [
-                    "Line 1: expected the columns external_code, name, address, postal_code, "
-                    "chain, is_active; missing columns: external_code, address, postal_code, "
+                    "Line 1: expected the columns slug, name, address, postal_code, "
+                    "chain_slug, is_active; missing columns: slug, address, postal_code, "
                     "is_active"
                 ]
             },
@@ -379,7 +383,7 @@ def test_file_name_and_content_type_are_not_trusted_or_required(admin, city):
     [
         ('{"city_id": "x", "dry_run": true, "file": "x"}', "application/json"),
         ("city_id=x&dry_run=true&file=x", "application/x-www-form-urlencoded"),
-        ("external_code,name\r\n", "text/csv"),
+        ("slug,name\r\n", "text/csv"),
     ],
 )
 def test_only_multipart_bodies_are_accepted(admin, body, content_type):
@@ -462,14 +466,14 @@ def test_import_saves_the_gyms_and_returns_only_the_count(admin, city, chains, d
     gyms = Gym.objects.filter(city=city)
     assert gyms.count() == 60
     assert gyms.filter(chain__isnull=False).count() == 39
-    assert set(gyms.filter(is_active=False).values_list("external_code", flat=True)) == {
+    assert set(gyms.filter(is_active=False).values_list("slug", flat=True)) == {
         "VAL-B-18",
         "VAL-C-08",
         "VAL-C-09",
     }
     # Unknown chain names became independent gyms; no chain was created.
-    assert gyms.get(external_code="VAL-B-01").chain is None
-    assert gyms.get(external_code="VAL-A-04").chain == chains["A"]
+    assert gyms.get(slug="VAL-B-01").chain is None
+    assert gyms.get(slug="VAL-A-04").chain == chains["A"]
     assert GymChain.objects.count() == 4
     assert hashlib.sha256(SAMPLE.read_bytes()).hexdigest() == digest
 
@@ -493,19 +497,19 @@ def test_uploading_the_same_file_again_applies_nothing(admin, city, chains):
 
 
 def test_file_with_new_and_already_saved_rows_applies_only_the_new_ones(admin, city):
-    first = csv_bytes(row("One", external_code="X1"))
+    first = csv_bytes(row("One", slug="X1"))
     assert post(admin, form(city, first, dry_run=None)).json() == {"applied": 1}
-    both = csv_bytes(row("One", external_code="X1"), row("Two", external_code="X2"))
+    both = csv_bytes(row("One", slug="X1"), row("Two", slug="X2"))
     assert post(admin, form(city, both, dry_run=None)).json() == {"applied": 1}
     assert sorted(Gym.objects.values_list("name", flat=True)) == ["One", "Two"]
 
 
 def test_any_invalid_row_rejects_the_import_and_lists_the_errors(admin, city, chains):
-    Gym.objects.create(city=city, name="Saved", external_code="X9")
+    make_gym(city=city, name="Saved", slug="X9")
     content = csv_bytes(
-        row("Fine", chain="Chain A"),
-        row("x" * 121, chain="Unknown"),
-        row("Saved"),  # the saved gym, without its external code
+        row("Fine", chain="chain-a"),
+        row("x" * 181, chain="Unknown"),
+        row("Saved"),  # the saved gym, without its slug
         row("Only warned", chain="Unknown"),
     )
     before = database_snapshot()
@@ -519,13 +523,13 @@ def test_any_invalid_row_rejects_the_import_and_lists_the_errors(admin, city, ch
                 {
                     "line": 3,
                     "errors": {
-                        "name": ["Ensure this value has at most 120 characters (it has 121)."]
+                        "name": ["Ensure this value has at most 180 characters (it has 181)."]
                     },
                 },
                 {
                     "line": 4,
                     "errors": {
-                        "non_field_errors": ["Constraint “gym_city_location_unique” is violated."]
+                        "non_field_errors": ["Constraint “gym_location_unique” is violated."]
                     },
                 },
             ],
@@ -566,12 +570,12 @@ def test_changes_made_after_the_first_check_are_caught_at_commit(admin, city, mo
     def validate_records(*args, **kwargs):
         result = original(*args, **kwargs)
         if not calls:  # another admin saves a clashing gym before the write transaction
-            Gym.objects.create(city=city, name="Two")
+            make_gym(city=city, name="Two")
         calls.append(1)
         return result
 
     monkeypatch.setattr(csv_import, "_validate_records", validate_records)
-    content = csv_bytes(row("One", external_code="X1"), row("Two", external_code="X2"))
+    content = csv_bytes(row("One", slug="X1"), row("Two", slug="X2"))
     response = post(admin, form(city, content, dry_run=None))
     assert response.status_code == 400
     assert [r["line"] for r in response.json()["errors"]["rows"]] == [3]
@@ -579,10 +583,10 @@ def test_changes_made_after_the_first_check_are_caught_at_commit(admin, city, mo
 
 
 def test_conflict_at_insert_time_is_a_400(admin, city):
-    Gym.objects.create(city=city, name="One")
+    make_gym(city=city, name="One")
     # As if another request saved it after the recheck: only the database notices.
     with patch.object(csv_import._SavedGyms, "conflicts", return_value=([], [])):
-        response = post(admin, form(city, csv_bytes(row("One", external_code="X1")), dry_run=None))
+        response = post(admin, form(city, csv_bytes(row("One", slug="X1")), dry_run=None))
     assert response.status_code == 400
     assert response.json() == {"errors": {"non_field_errors": [CONFLICT_MESSAGE]}}
     assert Gym.objects.count() == 1
@@ -593,18 +597,18 @@ def test_conflict_at_insert_time_is_a_400(admin, city):
 
 def test_mixed_import_keeps_ids_dates_and_memberships(admin, city, chains):
     member = make_user("member@example.com")
-    saved = Gym.objects.create(
+    saved = make_gym(
         city=city,
         chain=chains["C"],
         name="Old Name",
         address="Old Street",
         postal_code="1",
-        external_code="VAL-A-01",
+        slug="VAL-A-01",
     )
-    membership = GymMembership.objects.create(user=member, gym=saved)
+    membership = make_user_gym(user=member, gym=saved)
     response = post(admin, form(city, dry_run=None))
     assert response.json() == {"applied": 60}  # 59 created + 1 updated
-    updated = Gym.objects.get(external_code="VAL-A-01")
+    updated = Gym.objects.get(slug="VAL-A-01")
     assert (updated.pk, updated.created_at) == (saved.pk, saved.created_at)
     assert updated.updated_at > saved.updated_at
     saved.refresh_from_db()
@@ -614,7 +618,7 @@ def test_mixed_import_keeps_ids_dates_and_memberships(admin, city, chains):
         "",  # cleared: the sample has no postal codes
         chains["A"],
     )
-    assert GymMembership.objects.get(pk=membership.pk).gym_id == saved.pk
+    assert UserGym.objects.get(pk=membership.pk).gym_id == saved.pk
     assert Gym.objects.filter(city=city).count() == 60
 
 
@@ -625,18 +629,18 @@ def test_repeated_uploads_of_an_edited_file(admin, city, chains):
     edited = SAMPLE.read_bytes().replace(b"\r\n", b"\n")
     for old, new in [
         (b"Gym D05,", b"Gym D05 Renamed,"),  # name
-        (b'"Test Street A05, 1",,', b",,"),  # address cleared
-        (b",,Chain Z,", b",,Chain A,"),  # unknown chain now matches
-        (b",,Chain D,true\nVAL-D-10", b",,,false\nVAL-D-10"),  # independent and inactive
+        (b'"Test Street A05, 1",,', b'"New Street A05, 2",,'),  # address cleared
+        (b",,Chain Z,", b",,chain-a,"),  # unknown chain now matches
+        (b",,chain-d,true\nVAL-D-10", b",,,false\nVAL-D-10"),  # independent and inactive
     ]:
         assert edited.count(old) == 1
         edited = edited.replace(old, new)
-    edited += b"VAL-E-01,Gym E01,,,Chain A,true\n"  # a new gym
+    edited += b"VAL-E-01,Gym E01,1 Street,,chain-a,true\n"  # a new gym
 
     preview = post(admin, form(city, edited)).json()
     assert (preview["summary"]["to_update"], preview["summary"]["to_create"]) == (4, 1)
     assert {
-        r["gym"]["external_code"]: [c["field"] for c in r["changes"]]
+        r["gym"]["slug"]: [c["field"] for c in r["changes"]]
         for r in preview["rows"]
         if r["action"] == "update"
     } == {
@@ -647,7 +651,7 @@ def test_repeated_uploads_of_an_edited_file(admin, city, chains):
     }
     assert post(admin, form(city, edited, dry_run=None)).json() == {"applied": 5}
     assert original_ids < set(Gym.objects.values_list("pk", flat=True))  # nothing replaced
-    d09 = Gym.objects.get(external_code="VAL-D-09")
+    d09 = Gym.objects.get(slug="VAL-D-09")
     assert (d09.chain, d09.is_active) == (None, False)
 
     before = database_snapshot()
@@ -657,11 +661,11 @@ def test_repeated_uploads_of_an_edited_file(admin, city, chains):
 
 
 def saved_pair_and_clashing_file(city):
-    Gym.objects.create(city=city, name="First", external_code="X1")
-    Gym.objects.create(city=city, name="Taken")
+    make_gym(city=city, name="First", slug="X1")
+    make_gym(city=city, name="Taken")
     return csv_bytes(
-        row("Brand new", external_code="X9"),
-        row("Taken", external_code="X1"),  # the database refuses this update
+        row("Brand new", slug="X9"),
+        row("Taken", slug="X1"),  # the database refuses this update
     )
 
 

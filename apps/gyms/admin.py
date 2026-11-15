@@ -5,17 +5,25 @@ from django.utils.html import format_html, format_html_join
 from common.admin import InspectionAdmin, RecordAdmin, list_link, object_link, status_badge
 
 from .choices import GymImportResultChoices
-from .models import Gym, GymChain, GymImport, GymMembership
+from .models import Gym, GymChain, GymImport, UserGym
 
 
 @admin.register(GymChain)
 class GymChainAdmin(RecordAdmin):
-    list_display = ("name", "gyms_count")
-    search_fields = ("name",)
+    list_display = ("name", "slug", "is_active", "gyms_count")
+    list_filter = ("is_active",)
+    search_fields = ("name", "slug")
+    prepopulated_fields = {"slug": ("name",)}
     ordering = ("name", "id")
-    export_fields = (("id", "Chain ID"), ("name", "Name"))
+    export_fields = (
+        ("id", "Chain ID"),
+        ("name", "Name"),
+        ("slug", "Slug"),
+        ("website_url", "Website"),
+        ("is_active", "Active"),
+    )
     fieldsets = (
-        (None, {"fields": ("name",)}),
+        (None, {"fields": ("name", "slug", "website_url", "is_active")}),
         ("Record details", {"fields": ("id", "created_at", "updated_at")}),
     )
 
@@ -29,6 +37,7 @@ class GymChainAdmin(RecordAdmin):
 
 @admin.register(Gym)
 class GymAdmin(RecordAdmin):
+    prepopulated_fields = {"slug": ("name",)}
     list_display = (
         "name",
         "chain",
@@ -43,7 +52,7 @@ class GymAdmin(RecordAdmin):
         ("chain", admin.RelatedOnlyFieldListFilter),
         ("city__country", admin.RelatedOnlyFieldListFilter),
     )
-    search_fields = ("name", "address", "postal_code", "external_code", "city__name", "chain__name")
+    search_fields = ("name", "address", "postal_code", "slug", "city__name", "chain__name")
     search_help_text = "Search name, address, postal code, city or chain; paste an exact gym UUID."
     ordering = ("name", "city__name", "id")
     list_select_related = ("chain", "city", "city__country")
@@ -56,32 +65,35 @@ class GymAdmin(RecordAdmin):
         ("city__country__iso_code", "Country"),
         ("address", "Address"),
         ("postal_code", "Postal code"),
-        ("external_code", "External code"),
+        ("slug", "Slug"),
+        ("website_url", "Website"),
+        ("latitude", "Latitude"),
+        ("longitude", "Longitude"),
         ("is_active", "Active"),
     )
     fieldsets = (
-        (None, {"fields": ("name", "chain", "city", "is_active")}),
-        ("Location", {"fields": ("address", "postal_code", "external_code")}),
+        (None, {"fields": ("name", "slug", "chain", "city", "website_url", "is_active")}),
+        ("Location", {"fields": ("address", "postal_code", "latitude", "longitude")}),
         ("Record details", {"fields": ("id", "created_at", "updated_at")}),
     )
 
     def get_queryset(self, request):
-        return super().get_queryset(request).annotate(_members_count=Count("memberships"))
+        return super().get_queryset(request).annotate(_members_count=Count("user_gyms"))
 
     @admin.display(description="Members", ordering="_members_count")
     def members_count(self, obj):
-        return list_link(GymMembership, obj._members_count, gym__id__exact=obj.pk)
+        return list_link(UserGym, obj._members_count, gym__id__exact=obj.pk)
 
 
-@admin.register(GymMembership)
-class GymMembershipAdmin(InspectionAdmin):
+@admin.register(UserGym)
+class UserGymAdmin(InspectionAdmin):
     list_display = ("reference", "member_link", "gym_link", "access_type", "created_at")
     list_display_links = ("reference",)
     list_filter = ("access_type", ("gym__city__country", admin.RelatedOnlyFieldListFilter))
     search_fields = ("user__email", "gym__name", "gym__city__name")
     search_help_text = "Search member email, gym or city; paste an exact membership UUID."
     list_select_related = ("user", "gym", "gym__city")
-    ordering = ("-created_at", "id")
+    ordering = ("created_at", "id")
     date_hierarchy = "created_at"
     readonly_fields = ("member_link", "gym_link")
     export_fields = (

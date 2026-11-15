@@ -1,4 +1,5 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Q
 from drf_spectacular.utils import PolymorphicProxySerializer, extend_schema, extend_schema_view
 from rest_framework import generics, status
 from rest_framework.exceptions import APIException, ValidationError
@@ -10,20 +11,20 @@ from common.permissions import AdminModelPermissions
 from common.views import CatalogueListCreateView
 
 from . import csv_import
-from .models import Gym, GymChain, GymMembership
+from .models import Gym, GymChain, UserGym
 from .serializers import (
     GymChainSerializer,
     GymFilterSerializer,
     GymImportAppliedSerializer,
     GymImportPreviewSerializer,
     GymImportSerializer,
-    GymMembershipReplaceSerializer,
-    GymMembershipSerializer,
-    GymMembershipUpdateSerializer,
     GymSerializer,
+    UserGymReplaceSerializer,
+    UserGymSerializer,
+    UserGymUpdateSerializer,
     api_errors,
 )
-from .services import replace_gym_memberships
+from .services import replace_user_gyms
 
 
 @extend_schema_view(
@@ -34,7 +35,7 @@ from .services import replace_gym_memberships
     ),
 )
 class GymChainListView(CatalogueListCreateView):
-    queryset = GymChain.objects.all()
+    queryset = GymChain.objects.filter(is_active=True)
     serializer_class = GymChainSerializer
 
 
@@ -51,7 +52,9 @@ class GymChainListView(CatalogueListCreateView):
     ),
 )
 class GymListView(CatalogueListCreateView):
-    queryset = Gym.objects.filter(is_active=True, city__country__is_active=True)
+    queryset = Gym.objects.filter(is_active=True, city__country__is_active=True).filter(
+        Q(chain__isnull=True) | Q(chain__is_active=True)
+    )
     serializer_class = GymSerializer
     search_fields = ["name", "address"]
 
@@ -73,61 +76,55 @@ class GymListView(CatalogueListCreateView):
 @extend_schema_view(
     get=extend_schema(
         summary="List my saved gyms",
-        responses={200: GymMembershipSerializer(many=True), **error_responses(401)},
+        responses={200: UserGymSerializer(many=True), **error_responses(401)},
     ),
     post=extend_schema(
         summary="Save a gym",
-        responses={201: GymMembershipSerializer, **error_responses(400, 401)},
+        responses={201: UserGymSerializer, **error_responses(400, 401)},
     ),
     put=extend_schema(
         summary="Replace my saved gyms",
         description=(
             "Replace saved gyms atomically; an empty list clears them. "
-            "Omitted `access_type` preserves the saved value (blank for new gyms)."
+            "Omitted `access_type` preserves an existing entry; new entries require it."
         ),
-        request=GymMembershipReplaceSerializer,
-        responses={200: GymMembershipSerializer(many=True), **error_responses(400, 401)},
+        request=UserGymReplaceSerializer,
+        responses={200: UserGymSerializer(many=True), **error_responses(400, 401)},
     ),
 )
-class GymMembershipListView(generics.ListCreateAPIView):
+class UserGymListView(generics.ListCreateAPIView):
     """Gyms of the authenticated user: list them, join another gym or replace the list."""
 
-    serializer_class = GymMembershipSerializer
+    serializer_class = UserGymSerializer
 
     def get_queryset(self):
-        return GymMembership.objects.filter(user=self.request.user).select_related(
-            "gym", "gym__city"
-        )
+        return UserGym.objects.filter(user=self.request.user).select_related("gym", "gym__city")
 
     def put(self, request):
-        params = GymMembershipReplaceSerializer(
-            data=request.data, context=self.get_serializer_context()
-        )
+        params = UserGymReplaceSerializer(data=request.data, context=self.get_serializer_context())
         params.is_valid(raise_exception=True)
-        memberships = replace_gym_memberships(
-            user=request.user, entries=params.validated_data["gyms"]
-        )
+        memberships = replace_user_gyms(user=request.user, entries=params.validated_data["gyms"])
         return Response(self.get_serializer(memberships, many=True).data)
 
 
 @extend_schema_view(
     patch=extend_schema(
         summary="Change the access type of a saved gym",
-        responses={200: GymMembershipUpdateSerializer, **error_responses(400, 401, 404)},
+        responses={200: UserGymUpdateSerializer, **error_responses(400, 401, 404)},
     ),
     delete=extend_schema(
         summary="Remove a saved gym", responses={204: None, **error_responses(401, 404)}
     ),
 )
-class GymMembershipDetailView(generics.UpdateAPIView, generics.DestroyAPIView):
+class UserGymDetailView(generics.UpdateAPIView, generics.DestroyAPIView):
     """Change or remove an owned membership, including for inactive gyms."""
 
     http_method_names = ["patch", "delete", "options"]
-    serializer_class = GymMembershipUpdateSerializer
+    serializer_class = UserGymUpdateSerializer
     lookup_url_kwarg = "membership_id"
 
     def get_queryset(self):
-        return GymMembership.objects.filter(user=self.request.user).select_related("gym")
+        return UserGym.objects.filter(user=self.request.user).select_related("gym")
 
 
 # Allow multipart overhead above the file-size limit.
@@ -146,9 +143,9 @@ class RequestTooLarge(APIException):
         description=(
             "Active staff with `gyms.add_gym`. Upload a multipart CSV for one city.\n\n"
             "`dry_run=true` previews; false or omitted imports atomically and returns `applied`. "
-            "Existing external codes identify updates; identical rows are skipped. "
+            "Existing slugs identify updates; identical rows are skipped. "
             "Any invalid row rejects the whole import.\n\n"
-            "Chains match existing names; unknown names produce warnings. "
+            "Chains match exact `chain_slug` values; unknown slugs produce warnings. "
             "Imports are recorded in the admin import history; previews are not. "
             "See README for CSV rules."
         ),

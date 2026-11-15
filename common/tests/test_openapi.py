@@ -84,7 +84,7 @@ def test_schema_describes_custom_request_and_response_bodies(schema):
     login = paths["/api/v1/auth/login/"]["post"]
     assert json_schema(login["responses"]["200"])["$ref"].endswith("/TokenPair")
     replace = paths["/api/v1/users/me/gyms/"]["put"]
-    assert json_schema(replace[body])["$ref"].endswith("/GymMembershipReplaceRequest")
+    assert json_schema(replace[body])["$ref"].endswith("/UserGymReplaceRequest")
     assert json_schema(replace["responses"]["200"])["type"] == "array"
     assert json_schema(replace["responses"]["400"])["$ref"].endswith("/ErrorResponse")
     add_gym = paths["/api/v1/gyms/"]["post"]

@@ -4,18 +4,18 @@ from .views import (
     GymChainListView,
     GymImportView,
     GymListView,
-    GymMembershipDetailView,
-    GymMembershipListView,
+    UserGymDetailView,
+    UserGymListView,
 )
 
 urlpatterns = [
     path("gym-chains/", GymChainListView.as_view(), name="gym-chain-list"),
     path("gyms/", GymListView.as_view(), name="gym-list"),
     path("gyms/import/", GymImportView.as_view(), name="gym-import"),
-    path("users/me/gyms/", GymMembershipListView.as_view(), name="my-gym-list"),
+    path("users/me/gyms/", UserGymListView.as_view(), name="my-gym-list"),
     path(
         "users/me/gyms/<uuid:membership_id>/",
-        GymMembershipDetailView.as_view(),
+        UserGymDetailView.as_view(),
         name="my-gym-detail",
     ),
 ]

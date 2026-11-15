@@ -10,23 +10,37 @@ from common.serializers import ModelValidationMixin
 
 from . import csv_import
 from .choices import AccessTypeChoices
-from .models import Gym, GymChain, GymMembership
-from .services import join_gym, update_gym_membership
+from .models import Gym, GymChain, UserGym
+from .services import join_gym, update_user_gym
 
 
 class GymChainSerializer(ModelValidationMixin, serializers.ModelSerializer):
     class Meta:
         model = GymChain
-        fields = ("id", "name")
+        fields = ("id", "name", "slug", "website_url", "is_active")
+        extra_kwargs = {"slug": {"validators": []}}
 
 
 class GymSerializer(ModelValidationMixin, serializers.ModelSerializer):
     class Meta:
         model = Gym
         # "chain" is null for independent gyms.
-        fields = ("id", "city", "chain", "name", "address", "postal_code", "external_code")
+        fields = (
+            "id",
+            "city",
+            "chain",
+            "name",
+            "slug",
+            "address",
+            "postal_code",
+            "website_url",
+            "latitude",
+            "longitude",
+            "is_active",
+        )
         # ModelValidationMixin handles uniqueness.
         validators = []
+        extra_kwargs = {"slug": {"validators": []}}
 
 
 class GymFilterSerializer(serializers.Serializer):
@@ -49,16 +63,18 @@ class GymFilterSerializer(serializers.Serializer):
         return attrs
 
 
-class GymMembershipSerializer(serializers.ModelSerializer):
+class UserGymSerializer(serializers.ModelSerializer):
     gym = GymSerializer(read_only=True)
     gym_id = serializers.PrimaryKeyRelatedField(
         source="gym",
-        queryset=Gym.objects.filter(is_active=True, city__country__is_active=True),
+        queryset=Gym.objects.filter(is_active=True, city__country__is_active=True).filter(
+            Q(chain__isnull=True) | Q(chain__is_active=True)
+        ),
         write_only=True,
     )
 
     class Meta:
-        model = GymMembership
+        model = UserGym
         fields = ("id", "gym", "gym_id", "access_type", "created_at")
         read_only_fields = ("id", "created_at")
 
@@ -66,22 +82,22 @@ class GymMembershipSerializer(serializers.ModelSerializer):
         return join_gym(
             user=self.context["request"].user,
             gym=validated_data["gym"],
-            access_type=validated_data.get("access_type", ""),
+            access_type=validated_data["access_type"],
         )
 
 
-class GymMembershipUpdateSerializer(serializers.ModelSerializer):
+class UserGymUpdateSerializer(serializers.ModelSerializer):
     """Change how the user accesses a saved gym; the gym itself is not replaceable."""
 
     gym = GymSerializer(read_only=True)
 
     class Meta:
-        model = GymMembership
+        model = UserGym
         fields = ("id", "gym", "access_type", "created_at")
         read_only_fields = ("id", "created_at")
 
     def update(self, instance, validated_data):
-        return update_gym_membership(membership=instance, changes=validated_data)
+        return update_user_gym(membership=instance, changes=validated_data)
 
 
 @extend_schema_field(OpenApiTypes.UUID)
@@ -89,29 +105,42 @@ class SelectableGymField(serializers.PrimaryKeyRelatedField):
     """Active gyms, plus gyms the user already saved so a list can be resent unchanged."""
 
     def get_queryset(self):
-        saved = GymMembership.objects.filter(user=self.context["request"].user).values("gym_id")
+        saved = UserGym.objects.filter(user=self.context["request"].user).values("gym_id")
         return Gym.objects.filter(
-            Q(is_active=True, city__country__is_active=True) | Q(pk__in=saved)
+            (
+                Q(is_active=True, city__country__is_active=True)
+                & (Q(chain__isnull=True) | Q(chain__is_active=True))
+            )
+            | Q(pk__in=saved)
         )
 
 
-class GymMembershipEntrySerializer(serializers.Serializer):
+class UserGymEntrySerializer(serializers.Serializer):
     gym_id = SelectableGymField(source="gym")
-    # Omitted: keep the saved access type (blank for gyms that are new to the list).
+    # Omitted: keep an existing entry's access type; new entries require one.
     access_type = serializers.ChoiceField(
-        choices=AccessTypeChoices.choices, allow_blank=True, required=False
+        choices=AccessTypeChoices.choices,
+        required=False,
+        help_text="Required for new entries; omitted on saved entries to keep their access type.",
     )
 
 
-class GymMembershipReplaceSerializer(serializers.Serializer):
+class UserGymReplaceSerializer(serializers.Serializer):
     """Complete list of the user's gyms; an empty list clears it, a missing one is invalid."""
 
-    gyms = GymMembershipEntrySerializer(many=True, allow_empty=True)
+    gyms = UserGymEntrySerializer(many=True, allow_empty=True)
 
     def validate_gyms(self, value):
         gym_ids = [entry["gym"].pk for entry in value]
         if len(gym_ids) != len(set(gym_ids)):
             raise serializers.ValidationError("List each gym only once.")
+        saved = set(
+            UserGym.objects.filter(user=self.context["request"].user).values_list(
+                "gym_id", flat=True
+            )
+        )
+        if any(entry["gym"].pk not in saved and "access_type" not in entry for entry in value):
+            raise serializers.ValidationError("New gyms require an access_type.")
         return value
 
 
@@ -120,7 +149,8 @@ class GymImportSerializer(serializers.Serializer):
     file = serializers.FileField(
         allow_empty_file=True,
         help_text=(
-            f"UTF-8 CSV with the columns {', '.join(csv_import.COLUMNS)}; at most "
+            f"UTF-8 CSV with the columns {', '.join(csv_import.COLUMNS)}; optionally "
+            f"{', '.join(csv_import.OPTIONAL_COLUMNS)}. At most "
             f"{csv_import.MAX_FILE_BYTES // 1024} KiB and {csv_import.MAX_ROWS} rows."
         ),
     )
@@ -134,6 +164,7 @@ class GymImportSerializer(serializers.Serializer):
 class GymImportChainSerializer(serializers.Serializer):
     id = serializers.UUIDField()
     name = serializers.CharField()
+    slug = serializers.CharField()
 
 
 class GymImportGymSerializer(serializers.Serializer):
@@ -142,7 +173,10 @@ class GymImportGymSerializer(serializers.Serializer):
     name = serializers.CharField()
     address = serializers.CharField()
     postal_code = serializers.CharField()
-    external_code = serializers.CharField()
+    slug = serializers.CharField()
+    website_url = serializers.URLField(allow_blank=True)
+    latitude = serializers.DecimalField(max_digits=9, decimal_places=6, allow_null=True)
+    longitude = serializers.DecimalField(max_digits=9, decimal_places=6, allow_null=True)
     is_active = serializers.BooleanField()
     chain = GymImportChainSerializer(
         allow_null=True, help_text="Matched chain; null for independent gyms."
@@ -155,13 +189,13 @@ class GymImportConflictSerializer(serializers.Serializer):
     id = serializers.UUIDField(source="gym.id")
     name = serializers.CharField(source="gym.name")
     address = serializers.CharField(source="gym.address")
-    external_code = serializers.CharField(source="gym.external_code")
+    slug = serializers.CharField(source="gym.slug")
     is_active = serializers.BooleanField(source="gym.is_active")
     reasons = serializers.ListField(
         child=serializers.ChoiceField(
-            choices=[csv_import.CONFLICT_NAME_ADDRESS, csv_import.CONFLICT_EXTERNAL_CODE]
+            choices=[csv_import.CONFLICT_NAME_ADDRESS, csv_import.CONFLICT_SLUG]
         ),
-        help_text="Matching name/address (case-insensitive) or external code.",
+        help_text="Matching name/address (case-insensitive) or slug.",
     )
     differences = serializers.ListField(
         child=serializers.ChoiceField(choices=csv_import.GYM_FIELDS),
@@ -179,7 +213,9 @@ class GymImportChangeSerializer(serializers.Serializer):
 
 def _change_value(name, value):
     if name == "chain":
-        return {"id": str(value.pk), "name": value.name} if value else None
+        return {"id": str(value.pk), "name": value.name, "slug": value.slug} if value else None
+    if name in ("latitude", "longitude"):
+        return str(value) if value is not None else None
     return value
 
 

@@ -1,6 +1,6 @@
 """Validate and atomically import gym CSVs for one city.
 
-External codes identify updates; identical rows are skipped. Revalidate under the write
+Slugs identify updates; identical rows are skipped. Revalidate under the write
 lock before saving. Imports are recorded; previews only read. See README for CSV rules."""
 
 import csv
@@ -24,9 +24,11 @@ from .models import Gym, GymChain, GymImport
 
 logger = logging.getLogger(__name__)
 
-COLUMNS = ("external_code", "name", "address", "postal_code", "chain", "is_active")
-TEXT_COLUMNS = ("name", "address", "postal_code", "external_code")
-GYM_FIELDS = (*TEXT_COLUMNS, "is_active", "chain")
+COLUMNS = ("slug", "name", "address", "postal_code", "chain_slug", "is_active")
+OPTIONAL_COLUMNS = ("website_url", "latitude", "longitude")
+TEXT_COLUMNS = ("name", "address", "postal_code", "slug", "website_url")
+COORDINATE_COLUMNS = ("latitude", "longitude")
+GYM_FIELDS = (*TEXT_COLUMNS, *COORDINATE_COLUMNS, "is_active", "chain")
 MAX_FILE_BYTES = 1024 * 1024
 MAX_ROWS = 2000
 TRUE_VALUES = frozenset({"true", "1"})
@@ -37,7 +39,7 @@ UPDATE = "update"
 DUPLICATE = "duplicate"
 ERROR = "error"
 CONFLICT_NAME_ADDRESS = "name_address"
-CONFLICT_EXTERNAL_CODE = "external_code"
+CONFLICT_SLUG = "slug"
 
 
 @dataclass
@@ -288,8 +290,8 @@ def _apply_updates(rows: list[GymCsvRow]) -> list[Gym]:
 
 
 def chain_key(name: str) -> str:
-    """Match chain names using stripped SQL-compatible lowercase (see common.sqlite)."""
-    return name.strip().lower()
+    """Match the unique chain slug exactly, ignoring surrounding whitespace."""
+    return name.strip()
 
 
 def _existing_city(city) -> City:
@@ -354,7 +356,7 @@ def _check_header(header: list[str]) -> list[str]:
     columns = [column.strip().lower() for column in header]
     duplicated = sorted({column for column in columns if columns.count(column) > 1})
     missing = [column for column in COLUMNS if column not in columns]
-    unknown = [column for column in columns if column not in COLUMNS]
+    unknown = [column for column in columns if column not in (*COLUMNS, *OPTIONAL_COLUMNS)]
     problems = []
     if duplicated:
         problems.append(f"repeated columns: {', '.join(duplicated)}")
@@ -386,7 +388,7 @@ def _validate_records(city, columns, records) -> GymCsvValidation:
 def _chains_by_key() -> dict[str, list[GymChain]]:
     chains = defaultdict(list)
     for chain in GymChain.objects.all():
-        chains[chain_key(chain.name)].append(chain)
+        chains[chain_key(chain.slug)].append(chain)
     return chains
 
 
@@ -402,22 +404,31 @@ def _validate_row(
     cleaned = {}
     for column in TEXT_COLUMNS:
         # Stripped and NUL-free, like the admin forms and the API serializers.
-        value = values[column].strip()
+        value = values.get(column, "").strip()
         if "\x00" in value:
             row.errors[column] = ["Null characters are not allowed."]
         cleaned[column] = value
     is_active = _parse_is_active(values["is_active"], row)
     cleaned["is_active"] = IS_ACTIVE_DEFAULT if is_active is None else is_active
-    cleaned["chain"] = _match_chain(values["chain"], chains, row)
+    cleaned["chain"] = _match_chain(values["chain_slug"], chains, row)
+    for column in COORDINATE_COLUMNS:
+        cleaned[column] = values.get(column, "").strip() or None
     row.values = cleaned
 
-    errors = _model_errors(Gym(city=city, **cleaned))
+    candidate = Gym(city=city, **cleaned)
+    errors = _model_errors(candidate)
+    for column in COORDINATE_COLUMNS:
+        # Invalid numeric text cannot be rendered by the preview's DecimalField.
+        cleaned[column] = None if column in errors else getattr(candidate, column)
     failed = _failed_fields(errors)
     target = None
-    if cleaned["external_code"] and "external_code" not in failed:
-        targets = saved.by_code.get(cleaned["external_code"], [])
-        # Ambiguous codes are conflicts, not update targets.
+    if cleaned["slug"] and "slug" not in failed:
+        targets = saved.by_slug.get(cleaned["slug"], [])
+        # Slugs are global; importing into another city must not move a saved gym.
         target = targets[0] if len(targets) == 1 else None
+        if target and target.city_id != city.pk:
+            row.errors["slug"] = ["This slug belongs to a gym in another city."]
+            target = None
     if target and is_active is None:
         cleaned["is_active"] = target.is_active  # a blank never changes a saved gym's status
     # Check constraints only for valid fields, excluding the update target.
@@ -455,9 +466,14 @@ def _model_errors(gym: Gym) -> dict[str, list[str]]:
     except ValidationError as exc:
         errors = exc.update_error_dict(errors)
     try:
-        gym.validate_unique(exclude=_failed_fields(errors) | {"id"})
+        gym.validate_unique(exclude=_failed_fields(errors) | {"id", "slug"})
     except ValidationError as exc:
         errors = exc.update_error_dict(errors)
+    failed = _failed_fields(errors)
+    valid_coordinates = not failed.intersection(COORDINATE_COLUMNS)
+    if valid_coordinates and ((gym.latitude is None) != (gym.longitude is None)):
+        constraint = next(c for c in Gym._meta.constraints if c.name == "gym_coordinate_pair")
+        errors.setdefault(NON_FIELD_ERRORS, []).append(constraint.get_violation_error_message())
     return ValidationError(errors).message_dict if errors else {}
 
 
@@ -517,20 +533,21 @@ def _location_key(name: str, address: str) -> tuple[str, str]:
 
 
 class _SavedGyms:
-    """Index the city's gyms by unique constraints to avoid per-row queries."""
+    """Index city locations and global slugs to avoid per-row queries."""
 
-    LOCATION = "gym_city_location_unique"  # city, Lower(name), Lower(address)
-    EXTERNAL_CODE = "gym_city_external_unique"  # city, external_code; blank codes excluded
-    FIELDS = {LOCATION: {"name", "address"}, EXTERNAL_CODE: {"external_code"}}
-    REASONS = {LOCATION: CONFLICT_NAME_ADDRESS, EXTERNAL_CODE: CONFLICT_EXTERNAL_CODE}
+    LOCATION = "gym_location_unique"  # city, Lower(name), Lower(address)
+    SLUG = "gym_slug_unique"  # global SlugField(unique=True)
+    FIELDS = {LOCATION: {"name", "address"}, SLUG: {"slug"}}
+    REASONS = {LOCATION: CONFLICT_NAME_ADDRESS, SLUG: CONFLICT_SLUG}
 
     def __init__(self, city: City):
         self.by_location = defaultdict(list)
-        self.by_code = defaultdict(list)
-        for gym in Gym.objects.filter(city=city).select_related("chain").order_by("name", "id"):
-            self.by_location[_location_key(gym.name, gym.address)].append(gym)
-            if gym.external_code:
-                self.by_code[gym.external_code].append(gym)
+        self.by_slug = defaultdict(list)
+        for gym in Gym.objects.select_related("chain").order_by("name", "id"):
+            if gym.city_id == city.pk:
+                self.by_location[_location_key(gym.name, gym.address)].append(gym)
+            if gym.slug:
+                self.by_slug[gym.slug].append(gym)
 
     def conflicts(self, values: dict, *, skip_fields: set[str], exclude: Gym | None = None):
         """Return conflicts and violated constraints, excluding the gym being updated."""
@@ -538,8 +555,8 @@ class _SavedGyms:
         if not self.FIELDS[self.LOCATION] & skip_fields:
             key = _location_key(values["name"], values["address"])
             matches[self.LOCATION] = self.by_location.get(key, [])
-        if not self.FIELDS[self.EXTERNAL_CODE] & skip_fields and values["external_code"]:
-            matches[self.EXTERNAL_CODE] = self.by_code.get(values["external_code"], [])
+        if not self.FIELDS[self.SLUG] & skip_fields and values["slug"]:
+            matches[self.SLUG] = self.by_slug.get(values["slug"], [])
         if exclude is not None:
             matches = {
                 name: [gym for gym in gyms if gym.pk != exclude.pk]
@@ -557,18 +574,18 @@ class _SavedGyms:
 
 
 def _saved_values(gym: Gym) -> dict:
-    return {name: getattr(gym, name) for name in TEXT_COLUMNS} | {
+    return {name: getattr(gym, name) for name in (*TEXT_COLUMNS, *COORDINATE_COLUMNS)} | {
         "is_active": gym.is_active,
         "chain": gym.chain_id,
     }
 
 
 def _check_file_consistency(row: GymCsvRow, claimed: dict) -> None:
-    """Skip identical rows; reject conflicting location or external-code keys."""
+    """Skip identical rows; reject conflicting location or slug keys."""
     values = row.values
     keys = {("location", *_location_key(values["name"], values["address"])): "name and address"}
-    if values["external_code"]:
-        keys[("external_code", values["external_code"])] = "external code"
+    if values["slug"]:
+        keys[("slug", values["slug"])] = "slug"
     earlier = {claimed[key].line: claimed[key] for key in keys if key in claimed}
     if len(earlier) == 1:
         [first] = earlier.values()

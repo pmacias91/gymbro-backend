@@ -1,15 +1,16 @@
 """Shared helpers for the gym CSV tests: build files and prove the database is only read."""
 
 from contextlib import contextmanager
+from pathlib import Path
 
-from django.conf import settings
 from django.db import connection
+from django.utils.text import slugify
 
 from apps.gyms.csv_import import COLUMNS
-from apps.gyms.models import Gym, GymChain, GymMembership
+from apps.gyms.models import Gym, GymChain, UserGym
 from apps.location.models import City, Country
 
-SAMPLE = settings.BASE_DIR / "data" / "csv" / "gyms_test_data.csv"
+SAMPLE = Path(__file__).resolve().parent / "data" / "gyms_test_data.csv"
 HEADER = ",".join(COLUMNS)
 
 
@@ -17,9 +18,12 @@ def csv_bytes(*lines, header=HEADER, newline="\r\n"):
     return newline.join([header, *lines]).encode() + newline.encode()
 
 
-def row(name="Gym", *, chain="", address="", postal_code="", external_code="", is_active="true"):
+def row(
+    name="Gym", *, chain="", address="1 Test Street", postal_code="", slug=None, is_active="true"
+):
     """One CSV line in the header's column order; values are written as given (no quoting)."""
-    return ",".join([external_code, name, address, postal_code, chain, is_active])
+    slug = (slugify(name)[:180] or "new-gym") if slug is None else slug
+    return ",".join([slug, name, address, postal_code, chain, is_active])
 
 
 # Django constraint checks may use read-only savepoints.
@@ -55,5 +59,5 @@ GYM_IMPORT_INSERT = 'INSERT INTO "gyms_gymimport" ('
 def database_snapshot():
     return {
         model: sorted(model.objects.values_list("pk", "updated_at"))
-        for model in (Country, City, GymChain, Gym, GymMembership)
+        for model in (Country, City, GymChain, Gym, UserGym)
     }

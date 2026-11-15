@@ -1,19 +1,19 @@
 from django.db import IntegrityError, transaction
 from rest_framework.exceptions import ValidationError
 
-from .models import Gym, GymMembership
+from .models import Gym, UserGym
 
 
-def join_gym(*, user, gym: Gym, access_type: str = "") -> GymMembership:
+def join_gym(*, user, gym: Gym, access_type: str) -> UserGym:
     """Create the membership once per user and gym, also under concurrent requests."""
     try:
         with transaction.atomic():
-            return GymMembership.objects.create(user=user, gym=gym, access_type=access_type)
+            return UserGym.objects.create(user=user, gym=gym, access_type=access_type)
     except IntegrityError:
         raise ValidationError({"gym_id": ["You already joined this gym."]}) from None
 
 
-def update_gym_membership(*, membership: GymMembership, changes: dict) -> GymMembership:
+def update_user_gym(*, membership: UserGym, changes: dict) -> UserGym:
     """Save membership changes without overwriting fields changed by other requests."""
     for field, value in changes.items():
         setattr(membership, field, value)
@@ -23,27 +23,23 @@ def update_gym_membership(*, membership: GymMembership, changes: dict) -> GymMem
     return membership
 
 
-def replace_gym_memberships(*, user, entries: list[dict]) -> list[GymMembership]:
+def replace_user_gyms(*, user, entries: list[dict]) -> list[UserGym]:
     """Atomically replace saved gyms, preserving unchanged memberships and omitted access types."""
     with transaction.atomic():
-        saved = {m.gym_id: m for m in GymMembership.objects.filter(user=user)}
+        saved = {m.gym_id: m for m in UserGym.objects.filter(user=user)}
         listed_ids = {entry["gym"].pk for entry in entries}
         removed = [m.pk for gym_id, m in saved.items() if gym_id not in listed_ids]
         if removed:
-            GymMembership.objects.filter(pk__in=removed).delete()
+            UserGym.objects.filter(pk__in=removed).delete()
         added = []
         for entry in entries:
             membership = saved.get(entry["gym"].pk)
             if membership is None:
-                added.append(
-                    GymMembership(
-                        user=user, gym=entry["gym"], access_type=entry.get("access_type", "")
-                    )
-                )
+                added.append(UserGym(user=user, gym=entry["gym"], access_type=entry["access_type"]))
             elif "access_type" in entry and entry["access_type"] != membership.access_type:
-                update_gym_membership(
+                update_user_gym(
                     membership=membership, changes={"access_type": entry["access_type"]}
                 )
         if added:
-            GymMembership.objects.bulk_create(added)
-    return list(GymMembership.objects.filter(user=user).select_related("gym"))
+            UserGym.objects.bulk_create(added)
+    return list(UserGym.objects.filter(user=user).select_related("gym"))

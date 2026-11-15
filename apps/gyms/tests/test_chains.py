@@ -9,6 +9,7 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import User
 from apps.gyms.models import Gym, GymChain
+from apps.gyms.tests.factories import make_chain, make_gym
 from apps.location.models import City, Country
 
 pytestmark = pytest.mark.django_db
@@ -18,7 +19,7 @@ pytestmark = pytest.mark.django_db
 def chain_setup():
     country = Country.objects.create(name="Spain", iso_code="ES")
     city = City.objects.create(country=country, name="Café Town")
-    chain = GymChain.objects.create(name="Énergie Fitness")
+    chain = make_chain(name="Énergie Fitness")
     return city, chain
 
 
@@ -37,7 +38,7 @@ def gym_form(city, chain=None, **changes):
         "is_active": "on",
         "address": "1 Test Street",
         "postal_code": "",
-        "external_code": "",
+        "slug": "central-gym",
         "_save": "Save",
     }
     return data | changes
@@ -46,9 +47,9 @@ def gym_form(city, chain=None, **changes):
 def test_chain_identity_optional_membership_and_protection(chain_setup):
     city, chain = chain_setup
     with pytest.raises(IntegrityError), transaction.atomic():
-        GymChain.objects.create(name="ÉNERGIE FITNESS")
-    chained = Gym.objects.create(city=city, chain=chain, name="Énergie Centre")
-    independent = Gym.objects.create(city=city, name="Corner Gym")
+        make_chain(name="ÉNERGIE FITNESS")
+    chained = make_gym(city=city, chain=chain, name="Énergie Centre")
+    independent = make_gym(city=city, name="Corner Gym")
     assert independent.chain is None
     assert list(chain.gyms.all()) == [chained]
     with pytest.raises(ProtectedError):
@@ -63,16 +64,19 @@ def test_chain_identity_optional_membership_and_protection(chain_setup):
 
 def test_admin_creates_and_edits_chains(chain_setup, admin_client):
     _, chain = chain_setup
-    response = admin_client.post("/admin/gyms/gymchain/add/", {"name": "Iron House"})
+    response = admin_client.post(
+        "/admin/gyms/gymchain/add/", {"name": "Iron House", "slug": "iron-house", "is_active": "on"}
+    )
     assert response.status_code == 302
     created = GymChain.objects.get(name="Iron House")
     response = admin_client.post(
-        f"/admin/gyms/gymchain/{created.pk}/change/", {"name": "Iron House Gyms"}
+        f"/admin/gyms/gymchain/{created.pk}/change/",
+        {"name": "Iron House Gyms", "slug": "iron-house", "is_active": "on"},
     )
     assert response.status_code == 302
     created.refresh_from_db()
     assert created.name == "Iron House Gyms"
-    # A case-insensitive duplicate is reported on the form instead of failing in SQLite.
+    # A duplicate slug is reported on the form instead of failing in SQLite.
     response = admin_client.post("/admin/gyms/gymchain/add/", {"name": "énergie fitness"})
     assert response.status_code == 200
     assert response.context["adminform"].form.errors
@@ -91,13 +95,14 @@ def test_admin_assigns_changes_and_clears_gym_chain(chain_setup, admin_client):
     assert gym.chain == chain
     assert (
         admin_client.post(
-            "/admin/gyms/gym/add/", gym_form(city, name="Corner Gym", address="")
+            "/admin/gyms/gym/add/",
+            gym_form(city, name="Corner Gym", slug="corner-gym", address="2 Street"),
         ).status_code
         == 302
     )
     assert Gym.objects.get(name="Corner Gym").chain is None
 
-    other = GymChain.objects.create(name="Iron House")
+    other = make_chain(name="Iron House")
     url = f"/admin/gyms/gym/{gym.pk}/change/"
     assert admin_client.post(url, gym_form(city, other)).status_code == 302
     gym.refresh_from_db()
@@ -109,8 +114,8 @@ def test_admin_assigns_changes_and_clears_gym_chain(chain_setup, admin_client):
 
 def test_admin_lists_filters_and_searches_gyms_by_chain(chain_setup, admin_client):
     city, chain = chain_setup
-    chained = Gym.objects.create(city=city, chain=chain, name="Énergie Centre")
-    independent = Gym.objects.create(city=city, name="Corner Gym")
+    chained = make_gym(city=city, chain=chain, name="Énergie Centre")
+    independent = make_gym(city=city, name="Corner Gym")
 
     def listed(**params):
         response = admin_client.get("/admin/gyms/gym/", params)
@@ -139,9 +144,19 @@ def test_chain_endpoint_is_public_searchable_and_paginated(chain_setup):
         "count": 1,
         "next": None,
         "previous": None,
-        "results": [{"id": str(chain.pk), "name": chain.name}],
+        "results": [
+            {
+                "id": str(chain.pk),
+                "name": chain.name,
+                "slug": chain.slug,
+                "website_url": "",
+                "is_active": True,
+            }
+        ],
     }
-    GymChain.objects.bulk_create(GymChain(name=f"Chain {index:02}") for index in range(50))
+    GymChain.objects.bulk_create(
+        GymChain(name=f"Chain {index:02}", slug=f"chain-{index:02}") for index in range(50)
+    )
     first_page = client.get("/api/v1/gym-chains/")
     assert first_page.data["count"] == 51
     assert len(first_page.data["results"]) == 50
@@ -153,8 +168,8 @@ def test_chain_endpoint_is_public_searchable_and_paginated(chain_setup):
 
 def test_gym_responses_expose_chain_or_independence(chain_setup):
     city, chain = chain_setup
-    chained = Gym.objects.create(city=city, chain=chain, name="Énergie Centre")
-    independent = Gym.objects.create(city=city, name="Corner Gym")
+    chained = make_gym(city=city, chain=chain, name="Énergie Centre")
+    independent = make_gym(city=city, name="Corner Gym")
     # Assert on the rendered JSON: that is the contract clients receive.
     rows = {row["id"]: row for row in APIClient().get("/api/v1/gyms/").json()["results"]}
     assert rows[str(chained.pk)]["chain"] == str(chain.pk)
@@ -166,7 +181,11 @@ def test_gym_responses_expose_chain_or_independence(chain_setup):
     client = APIClient()
     client.force_authenticate(user)
     for gym in (chained, independent):
-        joined = client.post("/api/v1/users/me/gyms/", {"gym_id": str(gym.pk)}, format="json")
+        joined = client.post(
+            "/api/v1/users/me/gyms/",
+            {"gym_id": str(gym.pk), "access_type": "MEMBERSHIP"},
+            format="json",
+        )
         assert joined.status_code == 201, joined.data
     memberships = {
         row["gym"]["id"]: row["gym"] for row in client.get("/api/v1/users/me/gyms/").json()
@@ -182,13 +201,13 @@ def test_chain_filter_combines_with_search_and_location_filters(chain_setup):
     abroad = City.objects.create(
         country=Country.objects.create(name="France", iso_code="FR"), name="Paris"
     )
-    other_chain = GymChain.objects.create(name="Iron House")
-    centre = Gym.objects.create(city=city, chain=chain, name="Énergie Centre")
-    harbour = Gym.objects.create(city=other_city, chain=chain, name="Énergie Harbour")
-    paris = Gym.objects.create(city=abroad, chain=chain, name="Énergie Paris")
-    Gym.objects.create(city=city, chain=chain, name="Énergie Closed", is_active=False)
-    Gym.objects.create(city=city, chain=other_chain, name="Iron Centre")
-    Gym.objects.create(city=city, name="Corner Centre")
+    other_chain = make_chain(name="Iron House")
+    centre = make_gym(city=city, chain=chain, name="Énergie Centre")
+    harbour = make_gym(city=other_city, chain=chain, name="Énergie Harbour")
+    paris = make_gym(city=abroad, chain=chain, name="Énergie Paris")
+    make_gym(city=city, chain=chain, name="Énergie Closed", is_active=False)
+    make_gym(city=city, chain=other_chain, name="Iron Centre")
+    make_gym(city=city, name="Corner Centre")
     client = APIClient()
 
     def ids(**params):
@@ -214,11 +233,11 @@ def test_independent_filter_combines_with_search_and_location_filters(chain_setu
     abroad = City.objects.create(
         country=Country.objects.create(name="France", iso_code="FR"), name="Paris"
     )
-    chained = Gym.objects.create(city=city, chain=chain, name="Énergie Centre")
-    corner = Gym.objects.create(city=city, name="Corner Centre")
-    harbour = Gym.objects.create(city=city, name="Harbour Gym")
-    paris = Gym.objects.create(city=abroad, name="Paris Centre")
-    Gym.objects.create(city=city, name="Closed Corner", is_active=False)
+    chained = make_gym(city=city, chain=chain, name="Énergie Centre")
+    corner = make_gym(city=city, name="Corner Centre")
+    harbour = make_gym(city=city, name="Harbour Gym")
+    paris = make_gym(city=abroad, name="Paris Centre")
+    make_gym(city=city, name="Closed Corner", is_active=False)
     client = APIClient()
 
     def ids(**params):

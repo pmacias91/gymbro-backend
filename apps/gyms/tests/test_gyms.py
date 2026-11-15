@@ -7,7 +7,8 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.accounts.models import User
-from apps.gyms.models import Gym, GymMembership
+from apps.gyms.models import UserGym
+from apps.gyms.tests.factories import make_gym, make_user_gym
 from apps.location.models import City, Country
 
 pytestmark = pytest.mark.django_db
@@ -17,7 +18,7 @@ pytestmark = pytest.mark.django_db
 def gym_setup():
     country = Country.objects.create(name="Spain", iso_code="ES")
     city = City.objects.create(country=country, name="Café Town", province="Test Province")
-    gym = Gym.objects.create(city=city, name="Café Gym", address="1 Test Street")
+    gym = make_gym(city=city, name="Café Gym", address="1 Test Street")
     return country, city, gym
 
 
@@ -34,17 +35,17 @@ def member_client(gym_setup):
 def test_gym_identity_constraints_and_protection(gym_setup):
     country, city, gym = gym_setup
     assert gym.city == city
-    Gym.objects.create(city=city, name=gym.name, address="2 Another Street")
+    make_gym(city=city, name=gym.name, address="2 Another Street")
     with pytest.raises(IntegrityError), transaction.atomic():
-        Gym.objects.create(city=city, name="CAFÉ GYM", address="1 TEST STREET")
-    gym.external_code = "test-code"
+        make_gym(city=city, name="CAFÉ GYM", address="1 TEST STREET")
+    gym.slug = "test-code"
     gym.save()
     with pytest.raises(IntegrityError), transaction.atomic():
-        Gym.objects.create(city=city, name="Other", external_code="test-code")
+        make_gym(city=city, name="Other", slug="test-code")
     user = User.objects.create_user("member@example.com", "TestPassword123!")
-    GymMembership.objects.create(user=user, gym=gym)
+    make_user_gym(user=user, gym=gym)
     with pytest.raises(IntegrityError), transaction.atomic():
-        GymMembership.objects.create(user=user, gym=gym)
+        make_user_gym(user=user, gym=gym)
     with pytest.raises(ProtectedError):
         gym.delete()
     with pytest.raises(ProtectedError):
@@ -57,8 +58,8 @@ def test_gym_identity_constraints_and_protection(gym_setup):
 def test_gym_endpoints_filters_and_visibility(gym_setup):
     country, city, gym = gym_setup
     other_city = City.objects.create(country=country, name="Other Town")
-    Gym.objects.create(city=other_city, name="Other Gym")
-    Gym.objects.create(city=city, name="Closed Gym", is_active=False)
+    make_gym(city=other_city, name="Other Gym", address="2 Other Road")
+    make_gym(city=city, name="Closed Gym", is_active=False)
     client = APIClient()
     result = client.get("/api/v1/gyms/", {"city_id": city.pk, "search": "Caf"})
     assert result.status_code == 200
@@ -79,16 +80,26 @@ def test_membership_lifecycle_and_domain_ownership(gym_setup, member_client):
     country, city, gym = gym_setup
     client, user = member_client
     assert APIClient().get("/api/v1/users/me/gyms/").status_code == 401
-    created = client.post("/api/v1/users/me/gyms/", {"gym_id": str(gym.pk)}, format="json")
+    created = client.post(
+        "/api/v1/users/me/gyms/",
+        {"gym_id": str(gym.pk), "access_type": "MEMBERSHIP"},
+        format="json",
+    )
     assert created.status_code == 201, created.data
     assert created.data["gym"]["id"] == str(gym.pk)
-    duplicate = client.post("/api/v1/users/me/gyms/", {"gym_id": str(gym.pk)}, format="json")
+    duplicate = client.post(
+        "/api/v1/users/me/gyms/",
+        {"gym_id": str(gym.pk), "access_type": "MEMBERSHIP"},
+        format="json",
+    )
     assert duplicate.status_code == 400
     assert "gym_id" in duplicate.data["errors"]
-    inactive = Gym.objects.create(city=city, name="Closed Gym", is_active=False)
+    inactive = make_gym(city=city, name="Closed Gym", is_active=False)
     assert (
         client.post(
-            "/api/v1/users/me/gyms/", {"gym_id": str(inactive.pk)}, format="json"
+            "/api/v1/users/me/gyms/",
+            {"gym_id": str(inactive.pk), "access_type": "MEMBERSHIP"},
+            format="json",
         ).status_code
         == 400
     )
@@ -104,4 +115,4 @@ def test_membership_lifecycle_and_domain_ownership(gym_setup, member_client):
     gym.save()
     assert client.delete(f"/api/v1/users/me/gyms/{created.data['id']}/").status_code == 204
     assert client.get("/api/v1/users/me/gyms/").data == []
-    assert not GymMembership.objects.filter(user=user).exists()
+    assert not UserGym.objects.filter(user=user).exists()

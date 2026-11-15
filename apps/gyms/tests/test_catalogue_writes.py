@@ -10,6 +10,7 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import User
 from apps.gyms.models import Gym, GymChain
+from apps.gyms.tests.factories import make_chain, make_gym
 from apps.location.models import City, Country
 from common.serializers import CONFLICT_MESSAGE
 
@@ -53,8 +54,13 @@ def admin_allows_add(user, model):
 
 def payload(model, city):
     if model is GymChain:
-        return {"name": "Iron House"}
-    return {"name": "Central Gym", "city": str(city.pk)}
+        return {"name": "Iron House", "slug": "iron-house"}
+    return {
+        "name": "Central Gym",
+        "slug": "central-gym",
+        "address": "1 Street",
+        "city": str(city.pk),
+    }
 
 
 ACCOUNTS = {
@@ -133,26 +139,37 @@ def test_admin_adds_chain_and_gyms_through_a_real_login(city):
     )
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {login.data['access']}")
 
-    chain = client.post(ENDPOINTS[GymChain], {"name": "Iron House"}, format="json")
+    chain = client.post(
+        ENDPOINTS[GymChain], {"name": "Iron House", "slug": "iron-house"}, format="json"
+    )
     assert chain.status_code == 201, chain.data
-    assert set(chain.json()) == {"id", "name"}
+    assert set(chain.json()) == {"id", "name", "slug", "website_url", "is_active"}
     chained = client.post(
         ENDPOINTS[Gym],
         {
             "name": "Iron Centre",
+            "slug": "iron-centre",
             "city": str(city.pk),
             "chain": chain.json()["id"],
             "address": "1 Test Street",
             "postal_code": "28001",
-            # Not writable: ignored, so the new gym gets its own ID and is active.
+            # The supplied ID is ignored; the gym gets its own UUID.
             "id": str(uuid.uuid4()),
-            "is_active": False,
+            "is_active": True,
         },
         format="json",
     )
     assert chained.status_code == 201, chained.data
     independent = client.post(
-        ENDPOINTS[Gym], {"name": "Corner Gym", "city": str(city.pk), "chain": None}, format="json"
+        ENDPOINTS[Gym],
+        {
+            "name": "Corner Gym",
+            "slug": "corner-gym",
+            "address": "2 Street",
+            "city": str(city.pk),
+            "chain": None,
+        },
+        format="json",
     )
     assert independent.status_code == 201, independent.data
     assert independent.json()["chain"] is None
@@ -167,18 +184,18 @@ def test_admin_adds_chain_and_gyms_through_a_real_login(city):
 @pytest.fixture
 def admin_client(city):
     user = User.objects.create_superuser("admin@example.com", PASSWORD)
-    GymChain.objects.create(name="Énergie Fitness")
-    Gym.objects.create(city=city, name="Café Gym", address="1 Test Street", external_code="X1")
+    make_chain(name="Énergie Fitness")
+    make_gym(city=city, name="Café Gym", address="1 Test Street", slug="X1")
     return client_for(user)
 
 
 @pytest.mark.parametrize(
     ("model", "data", "error_field"),
     [
-        # Case- and accent-insensitive uniqueness that DRF alone would miss.
-        (GymChain, {"name": "ÉNERGIE FITNESS"}, "non_field_errors"),
+        # Global slug uniqueness and case-insensitive gym locations.
+        (GymChain, {"name": "Other", "slug": "energie-fitness"}, "slug"),
         (Gym, {"name": "CAFÉ GYM", "address": "1 TEST STREET"}, "non_field_errors"),
-        (Gym, {"name": "Other", "external_code": "X1"}, "non_field_errors"),
+        (Gym, {"name": "Other", "slug": "X1"}, "slug"),
         (GymChain, {"name": ""}, "name"),
         (GymChain, {"name": "x" * 121}, "name"),
         (Gym, {"name": "New", "postal_code": "9" * 21}, "postal_code"),
@@ -188,8 +205,9 @@ def admin_client(city):
     ],
 )
 def test_creation_applies_the_model_validation(city, admin_client, model, data, error_field):
+    data = {"slug": "new-slug", **data}
     if model is Gym:
-        data = {"city": str(city.pk), **data}
+        data = {"address": "1 Street", "city": str(city.pk), **data}
     count = model.objects.count()
     response = admin_client.post(ENDPOINTS[model], data, format="json")
     assert response.status_code == 400
@@ -203,47 +221,56 @@ def test_creation_applies_the_model_validation(city, admin_client, model, data, 
 @pytest.mark.parametrize(
     ("model", "data"),
     [
-        (GymChain, {"name": "ÉNERGIE FITNESS"}),
-        (Gym, {"name": "CAFÉ GYM", "address": "1 TEST STREET"}),
-        (Gym, {"name": "Other", "external_code": "X1"}),
+        (GymChain, {"name": "Other", "slug": "energie-fitness"}),
+        (Gym, {"name": "CAFÉ GYM", "slug": "another", "address": "1 TEST STREET"}),
+        (Gym, {"name": "Other", "slug": "X1"}),
     ],
 )
 def test_duplicates_are_reported_exactly_like_the_admin_form(city, admin_client, model, data):
+    data = {"slug": "new", **data}
     if model is Gym:
-        data = {"city": str(city.pk), **data}
-    api_errors = admin_client.post(ENDPOINTS[model], data, format="json").json()["errors"]
+        data = {"city": str(city.pk), "address": "1 Street", **data}
+    errors = admin_client.post(ENDPOINTS[model], data, format="json").json()["errors"]
     browser = Client()
     browser.force_login(User.objects.get(email="admin@example.com"))
-    form_data = {"chain": "", "address": "", "postal_code": "", "external_code": ""}
-    form_data |= {"is_active": "on"} if model is Gym else {}
-    page = browser.post(f"/admin/gyms/{model._meta.model_name}/add/", form_data | data)
-    assert page.status_code == 200  # the admin re-displays the form with its errors
-    assert api_errors == {
-        "non_field_errors": list(page.context["adminform"].form.non_field_errors())
-    }
+    page = browser.post(f"/admin/gyms/{model._meta.model_name}/add/", {"is_active": "on", **data})
+    form_errors = dict(page.context["adminform"].form.errors)
+    if "__all__" in form_errors:
+        form_errors["non_field_errors"] = form_errors.pop("__all__")
+    assert errors == form_errors
 
 
-def test_values_unique_only_within_their_scope_are_accepted(city, admin_client):
+def test_location_is_city_scoped_but_slug_is_global(city, admin_client):
     other_city = City.objects.create(country=city.country, name="Other Town")
-    accepted = [
-        {"name": "Café Gym", "address": "2 Other Street", "city": str(city.pk)},
-        {"name": "Café Gym", "address": "1 Test Street", "city": str(other_city.pk)},
-        {"name": "Another", "external_code": "X1", "city": str(other_city.pk)},
-        # Blank external codes never conflict.
-        {"name": "Blank One", "city": str(city.pk)},
-        {"name": "Blank Two", "city": str(city.pk)},
-    ]
-    for data in accepted:
-        response = admin_client.post(ENDPOINTS[Gym], data, format="json")
-        assert response.status_code == 201, (data, response.data)
+    for index, (address, target_city) in enumerate(
+        [("2 Street", city), ("1 Test Street", other_city)]
+    ):
+        response = admin_client.post(
+            ENDPOINTS[Gym],
+            {
+                "name": "Café Gym",
+                "slug": f"new-{index}",
+                "address": address,
+                "city": str(target_city.pk),
+            },
+            format="json",
+        )
+        assert response.status_code == 201, response.data
+    response = admin_client.post(
+        ENDPOINTS[Gym],
+        {"name": "Other", "slug": "X1", "address": "3 Street", "city": str(other_city.pk)},
+        format="json",
+    )
+    assert response.status_code == 400 and "slug" in response.data["errors"]
 
 
 def test_a_conflict_saved_after_validation_is_a_400_not_a_500(admin_client):
-    # Simulate another request saving the same chain between validation and insert.
-    with patch.object(GymChain, "full_clean"):
+    from django.db import IntegrityError
+
+    with patch.object(GymChain.objects, "create", side_effect=IntegrityError("race")):
         response = admin_client.post(
-            ENDPOINTS[GymChain], {"name": "énergie fitness"}, format="json"
+            ENDPOINTS[GymChain], {"name": "New", "slug": "new"}, format="json"
         )
     assert response.status_code == 400
-    assert "non_field_errors" in response.json()["errors"]
+    assert "non_field_errors" in response.data["errors"]
     assert GymChain.objects.count() == 1

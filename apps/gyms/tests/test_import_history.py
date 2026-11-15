@@ -10,7 +10,8 @@ from django.test import Client
 
 from apps.accounts.models import User
 from apps.gyms import csv_import
-from apps.gyms.models import Gym, GymChain, GymImport
+from apps.gyms.models import Gym, GymImport
+from apps.gyms.tests.factories import make_chain, make_gym
 from apps.location.models import City, Country
 from common.serializers import CONFLICT_MESSAGE
 
@@ -33,9 +34,7 @@ def city():
 
 @pytest.fixture
 def chains():
-    return {
-        letter: GymChain.objects.create(name=f"Chain {letter}") for letter in ("A", "B", "C", "D")
-    }
+    return {letter: make_chain(name=f"Chain {letter}") for letter in ("A", "B", "C", "D")}
 
 
 @pytest.fixture
@@ -121,12 +120,12 @@ def test_gym_changes_are_rolled_back_if_their_history_cannot_be_saved(importer, 
 
 
 def test_failed_import_is_recorded_after_the_rollback(importer, city, chains):
-    Gym.objects.create(city=city, name="Saved", external_code="X1")
+    make_gym(city=city, name="Saved", slug="X1")
     before = database_snapshot()
     content = csv_bytes(
-        row("Fine", chain="Chain A"),
-        row("x" * 121, chain="Unknown"),
-        row("Saved"),  # the saved gym without its external code
+        row("Fine", chain="chain-a"),
+        row("x" * 181, chain="Unknown"),
+        row("Saved"),  # the saved gym without its slug
     )
     upload = SimpleUploadedFile("Bad <gyms>.csv", content, content_type="text/csv")
     response = import_(client_for(importer), city, file=upload)
@@ -143,12 +142,12 @@ def test_failed_import_is_recorded_after_the_rollback(importer, city, chains):
         {
             "line": 3,
             "field": "name",
-            "message": "Ensure this value has at most 120 characters (it has 121).",
+            "message": "Ensure this value has at most 180 characters (it has 181).",
         },
         {
             "line": 4,
             "field": None,
-            "message": "Constraint “gym_city_location_unique” is violated.",
+            "message": "Constraint “gym_location_unique” is violated.",
         },
     ]
     assert record.warnings == [
@@ -168,13 +167,11 @@ def test_failure_inside_the_write_transaction_keeps_its_record(importer, city, m
         calls.append(1)
         result = original(*args, **kwargs)
         if len(calls) == 1:  # saved by someone else just before the write transaction
-            Gym.objects.create(city=city, name="Two")
+            make_gym(city=city, name="Two")
         return result
 
     monkeypatch.setattr(csv_import, "_validate_records", validate_records)
-    response = import_(
-        client_for(importer), city, csv_bytes(row("One"), row("Two", external_code="X2"))
-    )
+    response = import_(client_for(importer), city, csv_bytes(row("One"), row("Two", slug="X2")))
     assert response.status_code == 400
     assert list(Gym.objects.values_list("name", flat=True)) == ["Two"]  # "One" rolled back
     record = GymImport.objects.get()
@@ -183,9 +180,9 @@ def test_failure_inside_the_write_transaction_keeps_its_record(importer, city, m
 
 
 def test_database_conflict_at_commit_is_recorded(importer, city):
-    Gym.objects.create(city=city, name="One")
+    make_gym(city=city, name="One")
     with patch.object(csv_import._SavedGyms, "conflicts", return_value=([], [])):
-        response = import_(client_for(importer), city, csv_bytes(row("One", external_code="X1")))
+        response = import_(client_for(importer), city, csv_bytes(row("One", slug="X1")))
     assert response.status_code == 400
     record = GymImport.objects.get()
     assert record.result == "FAILED"
@@ -194,8 +191,8 @@ def test_database_conflict_at_commit_is_recorded(importer, city):
 
 
 def test_unexpected_error_is_recorded_without_its_message(importer, city):
-    Gym.objects.create(city=city, name="First", external_code="X1")
-    content = csv_bytes(row("New"), row("Renamed", external_code="X1"))
+    make_gym(city=city, name="First", slug="X1")
+    content = csv_bytes(row("New"), row("Renamed", slug="X1"))
     with patch.object(QuerySet, "bulk_update", side_effect=RuntimeError("secret SQL detail")):
         response = import_(client_for(importer), city, content)
     assert response.status_code == 500
